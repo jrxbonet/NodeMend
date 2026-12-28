@@ -65,6 +65,28 @@ async function main() {
     assert.equal(paths.migrateDirectory(conflictOld, conflictNew).reason, 'destination-exists');
     assert.equal(fs.readFileSync(path.join(conflictOld, 'keep'), 'utf8'), 'old');
     assert.equal(fs.readFileSync(path.join(conflictNew, 'keep'), 'utf8'), 'new');
+    // Per-user folder: both trees existing must not block start-up. The new folder wins, the
+    // old one is untouched, and only NodeMend's own missing small files are copied across.
+    const bothApp = path.join(tmp, 'both-appdata'), bothPd = path.join(tmp, 'both-pd');
+    fs.mkdirSync(path.join(bothApp, 'tidywin', 'Cache'), { recursive: true }); fs.mkdirSync(path.join(bothApp, 'nodemend'), { recursive: true }); fs.mkdirSync(bothPd);
+    fs.writeFileSync(path.join(bothApp, 'tidywin', 'settings.json'), '{"old":true}');
+    fs.writeFileSync(path.join(bothApp, 'tidywin', 'activation.json'), '{"old":true}');
+    fs.writeFileSync(path.join(bothApp, 'tidywin', 'Cache', 'blob'), 'cache');
+    fs.writeFileSync(path.join(bothApp, 'nodemend', 'settings.json'), '{"new":true}');
+    const both = paths.migrateLegacyData({ env: { ProgramData: bothPd, APPDATA: bothApp }, isPackaged: true, platform: 'win32', appData: bothApp });
+    const user = both.find(r => r.reason === 'destination-exists');
+    assert(user && user.blocking === false, 'per-user conflict is not blocking');
+    assert.deepEqual(user.adopted, ['activation.json']);
+    assert.equal(fs.readFileSync(path.join(bothApp, 'nodemend', 'settings.json'), 'utf8'), '{"new":true}');
+    assert.equal(fs.readFileSync(path.join(bothApp, 'nodemend', 'activation.json'), 'utf8'), '{"old":true}');
+    assert.equal(fs.readFileSync(path.join(bothApp, 'tidywin', 'settings.json'), 'utf8'), '{"old":true}');
+    assert(!fs.existsSync(path.join(bothApp, 'nodemend', 'Cache')));
+    assert(both.every(r => r.migrated || r.reason === 'absent' || r.blocking === false));
+    // Adoption happens once: a file the user removes afterwards is not copied back.
+    fs.unlinkSync(path.join(bothApp, 'nodemend', 'activation.json'));
+    const again = paths.migrateLegacyData({ env: { ProgramData: bothPd, APPDATA: bothApp }, isPackaged: true, platform: 'win32', appData: bothApp }).find(r => r.reason === 'destination-exists');
+    assert(again.blocking === false && again.adopted === null);
+    assert(!fs.existsSync(path.join(bothApp, 'nodemend', 'activation.json')));
     const empty = path.join(tmp, 'empty'); fs.mkdirSync(empty);
     assert(paths.migrateDirectory(conflictOld, empty).migrated);
     assert.equal(fs.readFileSync(path.join(empty, 'keep'), 'utf8'), 'old');

@@ -46,10 +46,13 @@ app.setName(BRAND.NAME);
 const storageUserData = process.env.PORTABLE_EXECUTABLE_DIR ? path.join(os.tmpdir(), 'NodeMend-portable')
   : ['tidywin', 'nodemend'].includes(path.basename(previousUserData).toLowerCase()) && path.dirname(previousUserData).toLowerCase() === appDataRoot.toLowerCase()
     ? path.join(appDataRoot, 'nodemend') : previousUserData;
-const migrationWarnings = [];
+const migrationWarnings = [], startupNotices = [];
 try {
   for (const result of PATHS.migrateLegacyData({ appData: appDataRoot, userDataDir: storageUserData, isPackaged: app.isPackaged })) {
-    if (!result.migrated && result.reason !== 'absent') migrationWarnings.push('Legacy data preserved at ' + result.legacy + '; migration skipped: ' + result.reason);
+    if (result.migrated || result.reason === 'absent') continue;
+    // A leftover per-user folder never blocks startup (lib/paths.js); it is only reported.
+    if (result.blocking === false) { if (result.adopted) startupNotices.push('NodeMend now keeps its settings in ' + result.destination + '. The older folder ' + result.legacy + ' was left untouched' + (result.adopted.length ? ' (copied across: ' + result.adopted.join(', ') + ')' : '') + '.'); }
+    else migrationWarnings.push('Legacy data preserved at ' + result.legacy + '; migration skipped: ' + result.reason);
   }
   if (!migrationWarnings.length) {
     fs.mkdirSync(storageUserData, { recursive: true });
@@ -177,7 +180,11 @@ app.whenReady().then(async () => {
 });
 app.on('window-all-closed', () => {
   for (const p of running.values()) { try { p.kill(); } catch { /* ignore */ } }
-  app.quit();
+  // A clean in progress stops at its next file (kill above) and writes its audit record;
+  // give it a moment to do so, bounded so quitting never hangs.
+  const quit = () => setImmediate(() => app.quit());
+  if (cleaning) Promise.race([cleaning.catch(() => {}), new Promise(r => setTimeout(r, 3000))]).then(quit);
+  else quit();
 });
 
 // ---------------------------------------------------------------- helpers
@@ -227,7 +234,11 @@ function expandEnv(p) {
 }
 
 // Run a PowerShell script that prints a single JSON document. Resolves with the parsed object.
-function psJson(script, args = []) {
+// opts.id registers the child under a task id so "Cancel task" can stop it; opts.timeoutMs
+// stops a script that never returns (the storage and Defender cmdlets can hang while Windows
+// servicing is busy) instead of leaving the window waiting for ever.
+const PS_TIMEOUT_MS = { 'sysinfo.ps1': 60e3, 'startup.ps1': 60e3, 'programs.ps1': 120e3, 'recyclebin.ps1': 120e3, 'diag.ps1': 300e3 };
+function psJson(script, args = [], opts = {}) {
   if (process.platform !== 'win32') {
     if (script === 'sysinfo.ps1') return Promise.resolve(PLATFORM.systemInfo());
     if (script === 'diag.ps1') return Promise.resolve(PLATFORM.healthSummary());
@@ -240,10 +251,18 @@ function psJson(script, args = []) {
     if (process.env.TIDYWIN_DEBUG) console.error(`[psJson] start ${script}`);
     const p = spawn(POWERSHELL, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file, ...args], { windowsHide: true });
     const out = []; const err = [];
+    const id = typeof opts.id === 'string' && /^t\d+$/.test(opts.id) && !running.has(opts.id) ? opts.id : null;
+    const limit = opts.timeoutMs != null ? opts.timeoutMs : PS_TIMEOUT_MS[script] || 0;
+    let stopped = null;
+    const timer = limit ? setTimeout(() => { stopped = `TIMEOUT: ${script} did not answer within ${Math.round(limit / 1000)} s`; try { p.kill(); } catch { /* already gone */ } }, limit) : null;
+    if (id) running.set(id, { kill: () => { stopped = 'CANCELLED'; p.kill(); } });
+    const done = () => { if (timer) clearTimeout(timer); if (id) running.delete(id); };
     p.stdout.on('data', d => out.push(d));
     p.stderr.on('data', d => err.push(d));
-    p.on('error', reject);
+    p.on('error', e => { done(); reject(e); });
     p.on('close', code => {
+      done();
+      if (stopped) return reject(new Error(stopped));
       if (process.env.TIDYWIN_DEBUG) console.error(`[psJson] close ${script} exit=${code} ${Date.now() - t0} ms stderr=${Buffer.concat(err).toString().slice(0, 200)}`);
       const text = Buffer.concat(out).toString('utf8').trim();
       const start = text.indexOf('{') >= 0 ? Math.min(...['{', '['].map(c => text.indexOf(c)).filter(i => i >= 0)) : -1;
@@ -353,7 +372,7 @@ const SMART = require('./lib/smart-clean').createSmartCleaner({
   clean: async ids => {
     const op = guard('clean:run', ids, undefined, ids), t0 = Date.now();
     try {
-      const result = await cleanRun(ids);
+      const result = await cleanRun(ids, NEVER_STOP, { background: true });
       auditDone(op, 'clean:run', ids, undefined, result, t0);
       return result;
     } catch (error) {
@@ -407,45 +426,67 @@ function resolvePaths(specs) {
   return out;
 }
 
-// Iterative walk, never follows reparse points, never throws.
-function walk(root, cat) {
-  const files = []; const dirs = []; const stack = [root];
-  try { PLATFORM.assertPlainDirectorySync(root); if (isProtected(root)) return { files, dirs, size: 0 }; } catch { return { files, dirs, size: 0 }; }
+// Iterative walk, never follows reparse points, never throws. Asynchronous on purpose: a
+// cache tree can hold several hundred thousand files, and walking it with blocking calls
+// froze the whole window (no repaint, no log, no Cancel) until the scan ended. Directory
+// reads and file stats now run on the I/O thread pool, in batches, and `shouldStop` is
+// checked between directories so "Cancel task" works.
+const STAT_BATCH = 64;
+const NEVER_STOP = () => false;
+async function walk(root, cat, shouldStop = NEVER_STOP) {
+  const files = []; const stack = [root];
+  try { PLATFORM.assertPlainDirectorySync(root); if (isProtected(root)) return { files, size: 0 }; } catch { return { files, size: 0 }; }
   const cutoff = cat.minAgeDays ? Date.now() - cat.minAgeDays * 86400e3 : Infinity;
   let size = 0;
-  while (stack.length) {
+  while (stack.length && !shouldStop()) {
     const dir = stack.pop();
     let entries = [];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    const candidates = [];
     for (const e of entries) {
       const full = path.join(dir, e.name);
       if (isProtected(full)) continue;
       if (e.isSymbolicLink()) continue;
-      if (e.isDirectory()) { dirs.push(full); stack.push(full); continue; }
+      if (e.isDirectory()) { stack.push(full); continue; }
       if (!e.isFile()) continue;
       if (cat.pattern && !cat.pattern.test(e.name)) continue;
-      let st; try { st = fs.lstatSync(full); } catch { continue; }
-      if (st.isSymbolicLink()) continue;
-      if (st.mtimeMs > cutoff) continue;
-      files.push({ p: full, s: st.size }); size += st.size;
+      candidates.push(full);
+    }
+    for (let i = 0; i < candidates.length && !shouldStop(); i += STAT_BATCH) {
+      const batch = candidates.slice(i, i + STAT_BATCH);
+      const stats = await Promise.all(batch.map(p => fs.promises.lstat(p).catch(() => null)));
+      for (let k = 0; k < batch.length; k++) {
+        const st = stats[k];
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+        if (st.mtimeMs > cutoff) continue;
+        files.push({ p: batch[k], s: st.size }); size += st.size;
+      }
     }
   }
-  return { files, dirs, size };
+  return { files, size };
 }
 
-function scanCategory(cat) {
+async function scanCategory(cat, shouldStop = NEVER_STOP) {
   let size = 0, count = 0;
   const roots = resolvePaths(cat.paths || []);
-  for (const r of roots) { const w = walk(r, cat); size += w.size; count += w.files.length; }
+  for (const r of roots) { const w = await walk(r, cat, shouldStop); size += w.size; count += w.files.length; }
   return { size, count, roots };
 }
 
-function cleanCategory(cat, progress) {
-  let freed = 0, deleted = 0, skipped = 0;
+// The per-file safety checks are unchanged and still run immediately before each delete
+// (plain directory, regular file, single link, not protected, old enough). Only the pacing
+// changed: the loop hands control back to the event loop every DELETE_BATCH files.
+const DELETE_BATCH = 50;
+async function cleanCategory(cat, progress, shouldStop = NEVER_STOP) {
+  let freed = 0, deleted = 0, skipped = 0, stopped = false;
   for (const r of resolvePaths(cat.paths || [])) {
-    const w = walk(r, cat);
+    if (shouldStop()) { stopped = true; break; }
+    const w = await walk(r, cat, shouldStop);
+    if (shouldStop()) { stopped = true; break; }   // a walk cut short lists only part of the tree
     let n = 0;
     for (const f of w.files) {
+      if (++n % DELETE_BATCH === 0) await tick();
+      if (shouldStop()) { stopped = true; break; }
       try {
         PLATFORM.assertPlainDirectorySync(path.dirname(f.p));
         const now = fs.lstatSync(f.p);
@@ -453,11 +494,11 @@ function cleanCategory(cat, progress) {
         fs.unlinkSync(f.p); freed += now.size; deleted++;
       }
       catch { skipped++; }
-      if (++n % 1000 === 0) progress(`${cat.name}: ${deleted} files, ${(freed / 1048576).toFixed(0)} MB…`);
+      if (n % 1000 === 0) progress(`${cat.name}: ${deleted} files, ${(freed / 1048576).toFixed(0)} MB…`);
     }
     // Leave directories intact: only approved cache files are removed.
   }
-  return { freed, deleted, skipped };
+  return stopped ? { freed, deleted, skipped, stopped } : { freed, deleted, skipped };
 }
 
 // ---------------------------------------------------------------- winget parsing
@@ -498,8 +539,18 @@ ipcMain.handle('app:info', async () => {
   return {
     elevated: isElevated(), version: VERSION, electron: process.versions.electron, platform: process.platform, capabilities: PLATFORM.getCapabilities(),
     packaged: app.isPackaged, hostname: os.hostname(), user: os.userInfo().username, domain: process.env.USERDOMAIN || null,
-    edition: licState.edition, build: currentBuild(), productName: productName(), lic: licState
+    edition: licState.edition, build: currentBuild(), productName: productName(), lic: licState, notices: startupNotices.slice()
   };
+});
+
+// Instant dashboard figures from Node itself, shown while sysinfo.ps1 (10 s or more: storage,
+// Defender and hotfix queries) is still running, and kept if that script fails.
+ipcMain.handle('sys:quick', async () => {
+  const cpus = os.cpus();
+  const drive = process.platform === 'win32' ? (process.env.SystemDrive || 'C:') : os.homedir();
+  let volume = null;
+  try { const s = await fs.promises.statfs(process.platform === 'win32' ? drive + '\\' : drive); volume = { letter: drive.replace(':', ''), size: s.blocks * s.bsize, free: s.bavail * s.bsize }; } catch { /* shown without a volume */ }
+  return { cpu: cpus.length ? cpus[0].model.trim() : '', threads: cpus.length, ramTotal: os.totalmem(), ramFree: os.freemem(), uptimeHours: Math.round(os.uptime() / 360) / 10, hostname: os.hostname(), volume };
 });
 
 ipcMain.handle('app:relaunchElevated', () => {
@@ -537,13 +588,13 @@ async function confirmUninstall(info) {
   return result.response === 1;
 }
 
-ipcMain.handle('ps:json', async (e, script, args) => {
+ipcMain.handle('ps:json', async (e, script, args, id) => {
   ({ script, args } = normalizePublicScript(script, args));
   checkScript(script); await licReady; if (tasksClosed) throw new Error('TIMEOUT: run is finishing');
   const op = guard('ps:json', script, args, targetOf('ps:json', script, args));
   const t0 = Date.now();
   const trustedArgs = await INPUTS.resolveUninstallArgs(script, args || [], id => psJson('uninstall-info.ps1', ['-Id', id]), confirmUninstall);
-  const r = await psJson(script, trustedArgs);
+  const r = await psJson(script, trustedArgs, { id });
   auditDone(op, 'ps:json', script, args, { ok: !(r && r.ok === false), error: (r && r.error) || null }, t0);
   return r;
 });
@@ -584,14 +635,21 @@ ipcMain.handle('task:exe', async (e, id, kind, args) => {
   return r;
 });
 
-ipcMain.handle('winget:list', async () => {
+ipcMain.handle('winget:list', async (e, id) => {
+  id = typeof id === 'string' && /^t\d+$/.test(id) && !running.has(id) ? id : null;
   const r = await new Promise((resolve) => {
-    const p = spawn('winget', ['upgrade', '--include-unknown', '--accept-source-agreements'], { windowsHide: true });
+    const p = spawn('winget', ['upgrade', '--include-unknown', '--accept-source-agreements', '--disable-interactivity'], { windowsHide: true });
     const out = [];
+    // winget can sit on a source refresh or an agreement prompt for ever: bounded and cancellable.
+    let stopped = null;
+    const timer = setTimeout(() => { stopped = 'TIMEOUT: winget did not answer within 180 s'; try { p.kill(); } catch { /* gone */ } }, 180e3);
+    if (id) running.set(id, { kill: () => { stopped = 'CANCELLED'; p.kill(); } });
+    p.on('close', () => { clearTimeout(timer); if (id) running.delete(id); });
     p.stdout.on('data', d => out.push(d)); p.stderr.on('data', d => out.push(d));
     p.on('error', err => resolve({ error: err.message, text: '' }));
-    p.on('close', code => resolve({ code, text: Buffer.concat(out).toString('utf8') }));
+    p.on('close', code => resolve({ code, stopped, text: Buffer.concat(out).toString('utf8') }));
   });
+  if (r.stopped) throw new Error(r.stopped);
   if (r.error) return { error: 'winget not found: ' + r.error, items: [] };
   return { items: parseWingetTable(r.text) };
 });
@@ -603,48 +661,87 @@ ipcMain.handle('clean:categories', async () => {
   return CATEGORIES.map(({ id, group, name, desc, on: def, special }) => ({ id, group, name, desc, on: on.includes(id) ? true : off.includes(id) ? false : def, special: !!special, locked }));
 });
 
-ipcMain.handle('clean:scan', async () => {
+// Each category's result is also pushed to the renderer as it completes ('clean:cat'), so the
+// sizes fill in live instead of all at once at the end. A cancelled scan returns the categories
+// it did not reach with `skipped: true`.
+const taskId = id => (typeof id === 'string' && /^t\d+$/.test(id) ? id : null);
+ipcMain.handle('clean:scan', async (e, id) => {
   await licReady;
+  id = taskId(id); if (id) cancelled.delete(id);
+  const shouldStop = () => !!id && cancelled.has(id);
   const results = [];
   for (const cat of CATEGORIES) {
-    send('task:line', { id: 'scan', line: 'Scanning ' + cat.name + '…' });
-    if (cat.special === 'recycle') {
-      try { const rb = await psJson('recyclebin.ps1'); results.push({ id: cat.id, size: rb.size, count: rb.count, roots: ['Recycle Bin'] }); }
-      catch (e) { results.push({ id: cat.id, size: 0, count: 0, roots: [], error: e.message }); }
-      continue;
+    let r;
+    if (shouldStop()) r = { id: cat.id, size: 0, count: 0, roots: [], skipped: true };
+    else {
+      send('task:line', { id: 'scan', line: 'Scanning ' + cat.name + '…' });
+      if (cat.special === 'recycle') {
+        try { const rb = await psJson('recyclebin.ps1', [], { id }); r = { id: cat.id, size: rb.size, count: rb.count, roots: ['Recycle Bin'] }; }
+        catch (err) { r = /^CANCELLED/.test(err.message) ? { id: cat.id, size: 0, count: 0, roots: [], skipped: true } : { id: cat.id, size: 0, count: 0, roots: [], error: err.message }; }
+      } else {
+        r = { id: cat.id, ...(await scanCategory(cat, shouldStop)) };
+        if (shouldStop()) r.skipped = true;   // stopped part-way: the total is incomplete
+      }
     }
-    results.push({ id: cat.id, ...scanCategory(cat) });
+    results.push(r);
+    send('clean:cat', r);
   }
+  if (id) cancelled.delete(id);
   return results;
 });
 
-ipcMain.handle('clean:run', async (e, ids) => {
+ipcMain.handle('clean:run', async (e, ids, id) => {
   ids = Array.isArray(ids) ? ids : [];
   await licReady; if (tasksClosed) throw new Error('TIMEOUT: run is finishing');
   const op = guard('clean:run', ids, undefined, ids);
   const t0 = Date.now();
-  const r = await cleanRun(ids);
-  auditDone(op, 'clean:run', ids, undefined, { ok: true, freed: r.totalFreed, deleted: r.results.reduce((a, b) => a + (b.deleted || 0), 0), skipped: r.results.reduce((a, b) => a + (b.skipped || 0), 0) }, t0);
+  id = taskId(id); if (id) cancelled.delete(id);
+  const r = await cleanRun(ids, () => !!id && cancelled.has(id));
+  if (id) cancelled.delete(id);
+  auditDone(op, 'clean:run', ids, undefined, { ok: true, cancelled: !!r.cancelled, freed: r.totalFreed, deleted: r.results.reduce((a, b) => a + (b.deleted || 0), 0), skipped: r.results.reduce((a, b) => a + (b.skipped || 0), 0) }, t0);
   return r;
 });
-async function cleanRun(ids) {
+// One clean at a time for the whole process. While it runs it holds a slot in `running`, so the
+// automatic cleaner never starts beside it, and its kill() (window close, unattended timeout)
+// stops it at the next file. A background (automatic) clean also gives way as soon as any other
+// task starts, and to a clean the user asks for.
+let cleaning = null, cleaningBackground = false, cleaningYield = false;
+async function cleanRun(ids, shouldStop = NEVER_STOP, opts = {}) {
+  if (cleaning) {
+    if (!cleaningBackground || opts.background) throw new Error('BUSY: a clean is already running');
+    cleaningYield = true; await cleaning.catch(() => {});
+    if (cleaning) throw new Error('BUSY: a clean is already running');
+  }
+  let killed = false;
+  running.set('clean', { kill: () => { killed = true; } });
+  cleaningBackground = !!opts.background; cleaningYield = false;
+  const stop = () => killed || tasksClosed || shouldStop() || (cleaningBackground && (cleaningYield || running.size > 1));
+  const job = cleanRunLocked(ids, stop);
+  cleaning = job;
+  try { return await job; }
+  finally { if (cleaning === job) { cleaning = null; cleaningBackground = false; } running.delete('clean'); }
+}
+async function cleanRunLocked(ids, shouldStop) {
   const systemVolume = process.platform === 'win32' ? (process.env.SystemDrive || 'C:') + '\\' : os.homedir();
   const before = fs.statfsSync ? fs.statfsSync(systemVolume) : null;
   const out = [];
+  let stopped = false;
   for (const cat of CATEGORIES.filter(c => ids.includes(c.id))) {
+    if (shouldStop()) { stopped = true; break; }
     send('task:line', { id: 'clean', line: 'Cleaning ' + cat.name + '…' });
     if (cat.special === 'recycle') {
-      try { const rb = await psJson('recyclebin.ps1', ['-Empty']); out.push({ id: cat.id, freed: rb.size, deleted: rb.count, skipped: 0 }); }
+      try { const rb = await psJson('recyclebin.ps1', ['-Empty'], { timeoutMs: 0 }); out.push({ id: cat.id, freed: rb.size, deleted: rb.count, skipped: 0 }); }
       catch (err) { out.push({ id: cat.id, freed: 0, deleted: 0, skipped: 0, error: err.message }); }
       continue;
     }
-    const r = cleanCategory(cat, line => send('task:line', { id: 'clean', line }));
+    const r = await cleanCategory(cat, line => send('task:line', { id: 'clean', line }), shouldStop);
     send('task:line', { id: 'clean', line: `  ${cat.name}: freed ${(r.freed / 1048576).toFixed(0)} MB, ${r.deleted} files removed, ${r.skipped} in use` });
+    if (r.stopped) { stopped = true; delete r.stopped; }
     out.push({ id: cat.id, ...r });
   }
   const after = fs.statfsSync ? fs.statfsSync(systemVolume) : null;
   const bsize = before ? before.bsize : 0;
-  return { results: out, totalFreed: out.reduce((a, b) => a + b.freed, 0),
+  return { results: out, totalFreed: out.reduce((a, b) => a + b.freed, 0), cancelled: stopped,
            freeBefore: before ? before.bavail * bsize : null, freeAfter: after ? after.bavail * bsize : null };
 }
 
@@ -1145,4 +1242,4 @@ function setPolicyForTest(objOrNull) { if (app.isPackaged) return false; testPol
 function setBuildForTest(editionOrNull) { if (app.isPackaged) return false; buildOverride = editionOrNull === 'solo' || editionOrNull === 'enterprise' ? editionOrNull : null; return app.isReady() ? resolveLicense() : true; }
 function getLicenseState() { return app.isPackaged ? false : licState; }
 
-module.exports = { winQuote, relaunchArgs, parseWingetTable, CATEGORIES, setLicenseForTest, setPolicyForTest, setBuildForTest, getLicenseState, resolveLicense, guard }; // for smoke tests
+module.exports = { winQuote, relaunchArgs, parseWingetTable, CATEGORIES, walk, scanCategory, cleanCategory, cleanRun, setLicenseForTest, setPolicyForTest, setBuildForTest, getLicenseState, resolveLicense, guard }; // for smoke tests

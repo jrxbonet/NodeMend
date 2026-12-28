@@ -41,6 +41,7 @@ npm start
 ## Test and build
 
 ```
+npm test             # every suite: unit tests, cleaner fixture test, interface test, smoke test
 npm run smoke        # unit tests for the key codec and gate, then the headless Electron smoke test
 npm run build        # dist/NodeMend-win32-x64/ and dist/portable/NodeMend-portable.exe
 ```

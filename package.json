@@ -1,6 +1,6 @@
 {
   "name": "nodemend",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Free and open-source Windows maintenance toolkit: cleaner, diagnostics, repairs, updates, startup manager, unattended runs and reports",
   "author": "Namer-Lavan",
   "license": "GPL-3.0-or-later",
@@ -15,6 +15,9 @@
     "start:solo": "set NODEMEND_EDITION=solo&& electron .",
     "smoke": "node test/license.test.js && electron smoketest.js",
     "test:license": "node test/license.test.js",
+    "test:ui": "electron test/cleaner-async.js && electron test/ui-flow.js && electron test/extras-ui.js",
+    "test:unit": "node test/rename.test.js && node test/cleaner-boundary.test.js && node test/performance.test.js && node test/platform.test.js && node test/prework.test.js && node test/privacy.test.js && node test/recovery.test.js && node test/smart-clean.test.js && node test/vendor.test.js",
+    "test": "npm run test:unit && npm run test:ui && npm run smoke",
     "icon": "electron makeicon.js && node scripts/png2ico.js icon.png icon.ico",
     "package": "node scripts/build.js --edition=enterprise --format=folder",
     "package:solo": "node scripts/build.js --edition=solo --format=folder",

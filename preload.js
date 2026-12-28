@@ -3,14 +3,16 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('tidy', {
   info:             ()               => ipcRenderer.invoke('app:info'),
   relaunchElevated: ()               => ipcRenderer.invoke('app:relaunchElevated'),
-  psJson:           (script, args)   => ipcRenderer.invoke('ps:json', script, args),
+  psJson:           (script, args, id) => ipcRenderer.invoke('ps:json', script, args, id),   // id (optional) makes the run cancellable
   runPs:            (id, script, a)  => ipcRenderer.invoke('task:ps', id, script, a),
   runExe:           (id, kind, args) => ipcRenderer.invoke('task:exe', id, kind, args),
   cancel:           (id)             => ipcRenderer.invoke('task:cancel', id),
-  wingetList:       ()               => ipcRenderer.invoke('winget:list'),
+  wingetList:       (id)             => ipcRenderer.invoke('winget:list', id),
   categories:       ()               => ipcRenderer.invoke('clean:categories'),
-  scan:             ()               => ipcRenderer.invoke('clean:scan'),
-  clean:            (ids)            => ipcRenderer.invoke('clean:run', ids),
+  scan:             (id)             => ipcRenderer.invoke('clean:scan', id),
+  onScanResult:     (cb)             => { ipcRenderer.on('clean:cat', (e, p) => cb(p)); },     // one category's size, as soon as it is known
+  sysQuick:         ()               => ipcRenderer.invoke('sys:quick'),
+  clean:            (ids, id)        => ipcRenderer.invoke('clean:run', ids, id),
   open:             (target)         => ipcRenderer.invoke('shell:open', target),
   saveText:         (opts)           => ipcRenderer.invoke('dialog:saveText', opts),
   dupDefaults:      ()               => ipcRenderer.invoke('dup:defaults'),

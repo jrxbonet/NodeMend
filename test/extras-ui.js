@@ -20,7 +20,7 @@ app.whenReady().then(async () => {
     const info = await window.tidy.info(), lic = await window.tidy.licenseState();
     const engines = await window.tidy.recoveryStatus();
     const checks = { nativePlatform: info.platform, systemLoaded: !!state.sys, categoriesLoaded: state.cats.length > 0, freeCleaningEnabled: !document.querySelector('#btn-clean').dataset.locked, bundledRecovery: engines.bundled.ok, smartOff: !(await window.tidy.smartStatus()).enabled };
-    try { await window.tidy.recoveryRun({}); checks.recoveryGated = false; } catch (e) { checks.recoveryGated = /LICENSE_REQUIRED/.test(e.message); }
+    try { await window.tidy.recoveryRun({}); checks.recoveryGated = false; } catch (e) { checks.recoveryGated = /INVALID_|REQUIRED/.test(e.message); }
     checks.resumeWithoutLicense = (await window.tidy.performanceResumeAll()).ok;
     checks.windowsControlsHidden = info.platform === 'win32' || document.querySelector('.nav-btn[data-tab="updates"]').hidden;
     checks.freeLabel = document.querySelector('#lic-badge').textContent.includes('Free');

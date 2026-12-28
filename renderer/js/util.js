@@ -51,13 +51,24 @@ const ICONS = {
   chev: '<path d="M6 9l6 6 6-6"/>',
   power: '<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>',
   key: '<circle cx="8" cy="14" r="4"/><path d="M10.8 11.2L20 2"/><path d="M16 6l3 3"/><path d="M13 9l2 2"/>',
-  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><path d="M12 15v2"/>'
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><path d="M12 15v2"/>',
+  cloud: '<path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a3.75 3.75 0 0 1 0 7.5z"/>'
 };
 function icon(name, cls = '') {
   return `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 }
 function applyIcons(root = document) {
   $$('[data-icon]', root).forEach(el => { if (!el.querySelector('svg.ic')) el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)); });
+}
+// A plain result object as a definition list: used where a tool returns a small status record.
+// Nested values are summarised, never dumped as raw JSON.
+function kvList(obj, labels = {}) {
+  const rows = Object.entries(obj || {}).filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => {
+    const name = labels[k] || k.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase());
+    const text = Array.isArray(v) ? (v.length ? v.map(x => typeof x === 'object' ? JSON.stringify(x) : String(x)).join(', ') : 'none') : typeof v === 'object' ? Object.entries(v).map(([a, b]) => a + ': ' + (typeof b === 'object' ? JSON.stringify(b) : b)).join(', ') : v === true ? 'yes' : v === false ? 'no' : String(v);
+    return '<dt>' + esc(name) + '</dt><dd>' + esc(text) + '</dd>';
+  }).join('');
+  return '<dl class="kv">' + rows + '</dl>';
 }
 function gauge(p, label, cls = '') {
   return `<div class="gauge ${cls || barClass(p)}" style="--p:${p}"><span>${label}</span></div>`;

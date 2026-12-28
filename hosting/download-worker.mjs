@@ -4,7 +4,7 @@ export function releaseKey(url) {
   const pathname = new URL(url).pathname;
   if (!pathname.startsWith(PREFIX)) return null;
   const key = pathname.slice(PREFIX.length);
-  return /^1\.5\.0\/(NodeMend-portable\.exe|SHA256SUMS\.txt|README\.txt|LICENSE\.txt|testdisk-7\.2-source\.tar\.bz2)$/.test(key) ? key : null;
+  return /^1\.5\.1\/(NodeMend-portable\.exe|SHA256SUMS\.txt|README\.txt|LICENSE\.txt|testdisk-7\.2-source\.tar\.bz2)$/.test(key) ? key : null;
 }
 export default {
   async fetch(request, env) {

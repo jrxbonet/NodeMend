@@ -5,24 +5,64 @@ const state = { info: null, sys: null, diag: null, cats: [], scan: null, lastCle
   lic: null, policy: {}, unattended: false, allReboot: false, allStatus: {}, allStarted: null, allFinished: null, hiddenTabs: [] };
 
 // ---------------------------------------------------------------- log + task plumbing
+// The log lives behind a one-line status bar: the bar always shows the newest line, the full
+// log opens on demand. A failed task turns the bar red until the next task starts.
 const logEl = $('#log');
+const LOG_MAX_CHARS = 400000;   // an all-day session must not grow the page without limit
 function log(line, cls) {
   const t = new Date().toLocaleTimeString();
   logEl.appendChild(document.createTextNode(`[${t}] ${line}\n`));
+  if (logEl.textContent.length > LOG_MAX_CHARS) logEl.textContent = logEl.textContent.slice(-LOG_MAX_CHARS / 2);
   logEl.scrollTop = logEl.scrollHeight;
+  const last = $('#log-last'); if (last) last.textContent = String(line).trim();
+  if (/^✖/.test(line)) $('#log-panel').classList.add('failed');
 }
 if (DESKTOP) window.tidy.onLine(({ id, line }) => { log(line); if (state.busy) state.taskLines.push(line); });
 
-// Spec 5.3: every confirm()/alert() goes through these so the hidden unattended window never
-// blocks on a modal. In GUI mode they are the plain browser dialogs.
-function ask(msg) { if (state.unattended) { log('auto-confirm: ' + String(msg).split('\n')[0]); return true; } return confirm(msg); }
-function notify(msg) { if (state.unattended) { log('notice: ' + msg); return; } alert(msg); }
+// Short-lived notice in the corner for an outcome worth seeing without opening the log.
+function toast(msg, kind = 'ok', ms = 6000) {
+  if (state.unattended) return;
+  const t = el(`<div class="toast ${esc(kind)}" role="status">${esc(msg)}</div>`);
+  $('#toasts').appendChild(t);
+  setTimeout(() => t.remove(), ms);
+}
 
+// Spec 5.3: every question and notice goes through these so the hidden unattended window never
+// blocks on a modal (there, ask() answers true at once and notify() only logs). In the window
+// they open the in-app dialog and return a promise: callers `await ask(...)`.
+function dialogBox(msg, { okText = 'OK', cancelText = 'Cancel', danger = false, notice = false } = {}) {
+  const d = $('#dlg'), parts = String(msg).split('\n\n');
+  $('#dlg-title').textContent = parts[0];
+  $('#dlg-body').textContent = parts.slice(1).join('\n\n'); $('#dlg-body').hidden = parts.length < 2;
+  const ok = $('#dlg-ok'), cancel = $('#dlg-cancel');
+  ok.textContent = okText; ok.className = danger ? 'danger' : 'primary';
+  cancel.textContent = cancelText; cancel.hidden = notice;
+  if (dialogBox.dismiss) dialogBox.dismiss();                     // an earlier question still open is answered "no"
+  return new Promise(resolve => {
+    const finish = v => { dialogBox.dismiss = null; ok.onclick = cancel.onclick = d.oncancel = null; if (d.open) d.close(); resolve(v); };
+    dialogBox.dismiss = () => finish(false);
+    ok.onclick = () => finish(true); cancel.onclick = () => finish(false);
+    d.oncancel = e => { e.preventDefault(); finish(false); };      // Esc
+    if (d.open) d.close();
+    d.showModal(); (danger ? cancel : ok).focus();                 // a destructive question defaults to Cancel
+  });
+}
+function ask(msg, opts) { if (state.unattended) { log('auto-confirm: ' + String(msg).split('\n')[0]); return true; } return dialogBox(msg, opts); }
+function notify(msg) { if (state.unattended) { log('notice: ' + msg); return; } return dialogBox(msg, { notice: true }); }
+
+let busyTimer = null;
 function setBusy(label) {
   state.busy = label;
   $('#log-spinner').hidden = !label;
   $('#log-panel').classList.toggle('busy', !!label);
-  $('#log-title').textContent = label ? `Running: ${label}` : 'Activity log';
+  if (label) $('#log-panel').classList.remove('failed');
+  clearInterval(busyTimer); busyTimer = null;
+  const title = $('#log-title');
+  if (label) {
+    const t0 = Date.now();
+    const paint = () => { const s = Math.floor((Date.now() - t0) / 1000); title.textContent = `${label} · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+    paint(); busyTimer = setInterval(paint, 1000);
+  } else title.textContent = 'Ready';
   $('#btn-cancel').hidden = !label;
   $$('.needs-idle').forEach(b => { b.disabled = !!label || b.dataset.keepDisabled === '1' || !!b.dataset.locked; });
 }
@@ -45,20 +85,49 @@ function gateFailure(label, e) {
   const m = String(e && e.message || e), pol = /POLICY_DENIED:(\S+)/.exec(m);
   if (/LICENSE_REQUIRED/.test(m)) { log(`License required for ${label}.`); if (!state.unattended) showTab('license'); return true; }
   if (pol) { log(`Disabled by policy (${pol[1]}): ${label}`); return true; }
-  log(`✖ ${label} failed: ${m}`); return false;
+  const text = m.replace(/^Error invoking remote method '[^']+': Error: /, '');
+  if (/^CANCELLED\b/.test(text)) { log(`${label}: cancelled.`); return false; }
+  if (/^TIMEOUT\b/.test(text)) { log(`✖ ${label} gave no answer in time and was stopped. Windows may be busy with updates; try again in a few minutes.`); toast(`${label} gave no answer and was stopped.`, 'bad'); return false; }
+  log(`✖ ${label} failed: ${text}`); toast(`${label} failed. Open the activity log for details.`, 'bad'); return false;
 }
 $('#btn-cancel').onclick = () => { if (state.currentTask && DESKTOP) { window.tidy.cancel(state.currentTask); log('Cancel requested.'); } };
-$('#btn-log-clear').onclick = () => { logEl.textContent = ''; };
-$('#btn-log-copy').onclick = () => navigator.clipboard.writeText(logEl.textContent);
-$('#btn-log-toggle').onclick = () => { const p = $('#log-panel'); p.classList.toggle('collapsed'); $('#btn-log-toggle svg').style.transform = p.classList.contains('collapsed') ? 'rotate(180deg)' : ''; };
+$('#btn-log-clear').onclick = () => { logEl.textContent = ''; $('#log-last').textContent = ''; $('#log-panel').classList.remove('failed'); };
+$('#btn-log-copy').onclick = () => { navigator.clipboard.writeText(logEl.textContent); toast('Activity log copied.'); };
+function setLogOpen(open) {
+  $('#log-panel').classList.toggle('collapsed', !open);
+  $('#btn-log-toggle').setAttribute('aria-expanded', String(open));
+  if (open) logEl.scrollTop = logEl.scrollHeight;
+  try { localStorage.setItem('nodemend.logOpen', open ? '1' : '0'); } catch { /* storage unavailable: the choice just is not remembered */ }
+}
+$('#btn-log-toggle').onclick = () => setLogOpen($('#log-panel').classList.contains('collapsed'));
+$('#log-last').onclick = () => setLogOpen(true);
 
 // ---------------------------------------------------------------- tabs
 const TITLES = { dashboard: 'Dashboard', cleaner: 'Cleaner', health: 'Health & Repair', updates: 'Updates', startup: 'Startup programs', duplicates: 'Duplicate files', programs: 'Uninstall programs', license: 'About', recovery: 'File Recovery', storage: 'Disk Analyzer', privacy: 'Privacy', performance: 'Performance', smart: 'Smart Cleaning', cloud: 'Cloud Folders', vpn: 'VPN Setup' };
+// One line under the page title saying what the page is for.
+const SUBTITLES = {
+  dashboard: 'How this PC is doing, and the two one-click maintenance runs.',
+  cleaner: 'Remove temporary files and caches that Windows and apps rebuild on their own.',
+  smart: 'Let NodeMend clear the safe caches on a timer while it is open.',
+  duplicates: 'Find byte-for-byte copies of the same file and send the extras to the Recycle Bin.',
+  storage: 'See which files take the most room in a folder.',
+  cloud: 'See which files take the most room in a OneDrive or Google Drive folder.',
+  health: 'Check for faults, then repair Windows system files and scan the disk.',
+  updates: 'Windows updates, Defender signatures, drivers and app upgrades in one place.',
+  startup: 'Choose which programs start when you sign in.',
+  programs: 'Remove installed programs with their own uninstallers.',
+  performance: 'Pause optional background apps while you need the PC at full speed.',
+  privacy: 'Clear browsing history and advertising-tracker cookies.',
+  vpn: 'Free VPN options from providers NodeMend does not run.',
+  recovery: 'Try to get deleted files back from a drive or a disk image.',
+  license: 'Version, source code and optional organisation settings.'
+};
 function showTab(name) {
   if (state.hiddenTabs.includes(name)) return;                 // policy hideTabs: stay where we are
-  $$('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  $$('.nav-btn').forEach(b => { const on = b.dataset.tab === name; b.classList.toggle('active', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
   $$('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + name));
   $('#tab-title').textContent = TITLES[name] || name;
+  $('#tab-sub').textContent = SUBTITLES[name] || '';
   if (name === 'startup' && !state.startup.length) loadStartup();
   if (name === 'cleaner' && !state.cats.length) loadCategories();
   if (name === 'duplicates' && !state.dupRoots.length) loadDupRoots();
@@ -107,10 +176,63 @@ function renderSys(s) {
     <div class="card"><h3>${icon('disk')} Volumes</h3>${vols}</div>
     <div class="card wide"><h3>${icon('memory')} Physical disks</h3><table><thead><tr><th>Disk</th><th>Health</th><th>Temp</th><th>Wear</th><th>Power-on</th></tr></thead><tbody>${disks}</tbody></table></div>`;
 }
+// What the dashboard asks the user to look at, most urgent first. Each item is
+// { level: 'bad' | 'warn', title, detail, action?: { label, run } }. The thresholds are the
+// judgement calls: tune them here.
+const ATTENTION = { volumeFullPct: 90, systemFreeGB: 15, signatureAgeDays: 3, uptimeHours: 14 * 24 };
+function attentionItems(s) {
+  const items = [];
+  const def = s.defender || {};
+  for (const d of s.disks || []) if (d.health && d.health !== 'Healthy') items.push({ level: 'bad', title: `Disk "${d.name}" reports ${d.health}`, detail: 'Back up anything on it that you cannot replace, then check it with the maker\'s tool.' });
+  if (def.realtime === false) items.push({ level: 'bad', title: 'Real-time virus protection is off', detail: 'Unless another antivirus is installed, this PC is not being protected.', action: { label: 'Open Windows Security', run: () => window.tidy.open('ms-settings:windowsdefender') } });
+  for (const v of s.volumes || []) {
+    const usedPct = pct(v.size - v.free, v.size), lowSystem = v.letter === 'C' && v.free < ATTENTION.systemFreeGB * 1073741824;
+    if (v.size && (usedPct >= ATTENTION.volumeFullPct || lowSystem)) items.push({ level: lowSystem ? 'bad' : 'warn', title: `Drive ${v.letter}: is nearly full`, detail: `${fmtBytes(v.free)} free of ${fmtBytes(v.size)}.`, action: v.letter === 'C' ? { label: 'Open the Cleaner', run: () => showTab('cleaner') } : { label: 'Find large files', run: () => showTab('storage') } });
+    if (v.health && v.health !== 'Healthy') items.push({ level: 'bad', title: `Drive ${v.letter}: reports ${v.health}`, detail: 'Run "Scan drive C: for errors" on the Health & Repair page, and back up important files.', action: { label: 'Open Health & Repair', run: () => showTab('health') } });
+  }
+  if (s.pendingReboot) items.push({ level: 'warn', title: 'A restart is waiting', detail: 'Windows has updates or repairs that finish only after a restart.' });
+  if (def.sigAgeDays > ATTENTION.signatureAgeDays) items.push({ level: 'warn', title: `Virus definitions are ${def.sigAgeDays} days old`, detail: 'Defender normally updates them every day.', action: { label: 'Update now', run: () => { showTab('updates'); $('#btn-defupdate').click(); } } });
+  if (s.uptimeHours > ATTENTION.uptimeHours) items.push({ level: 'warn', title: `Windows has been running for ${Math.round(s.uptimeHours / 24)} days`, detail: 'A restart clears stuck processes and lets pending updates install.' });
+  return items;
+}
+function renderAttention(s) {
+  const box = $('#attention'); if (!box) return;
+  const items = attentionItems(s);
+  box.hidden = false; box.classList.toggle('clear', !items.length);
+  if (!items.length) { box.innerHTML = `<div class="attn"><div><b>${icon('check')} Nothing needs your attention</b><p>Disks are healthy, protection is on and no restart is waiting.</p></div></div>`; return; }
+  box.innerHTML = `<h3>${icon('alert')} Needs attention</h3>` + items.map((it, i) => `<div class="attn"><div><b class="${it.level}">${esc(it.title)}</b><p>${esc(it.detail)}</p></div>${it.action ? `<button class="tiny" data-attn="${i}">${esc(it.action.label)}</button>` : ''}</div>`).join('');
+  $$('[data-attn]', box).forEach(b => b.onclick = () => items[+b.dataset.attn].action.run());
+}
+// First paint from Node's own figures (instant), replaced when sysinfo.ps1 answers.
+function renderSysQuick(q) {
+  const used = q.ramTotal - q.ramFree, rp = pct(used, q.ramTotal), v = q.volume;
+  $('#sys-cards').innerHTML = `
+    <div class="card accent wide"><div style="display:flex;gap:22px;align-items:center;flex-wrap:wrap">
+      <div>${gauge(rp, rp + '%')}</div>
+      <div style="flex:1;min-width:220px"><div class="stat-big">${fmtBytes(used)} <small>of ${fmtBytes(q.ramTotal)} memory in use</small></div>
+        <div class="muted small" style="margin-top:4px">${esc(q.cpu)} · ${q.threads} threads · up ${q.uptimeHours} h</div></div></div></div>
+    ${v ? `<div class="card"><h3>${icon('disk')} Volumes</h3><div class="vol">${gauge(pct(v.size - v.free, v.size), pct(v.size - v.free, v.size) + '%')}<div class="meta"><b>${esc(v.letter)}:</b><div class="muted small">${fmtBytes(v.free)} free of ${fmtBytes(v.size)}</div></div></div></div>` : ''}
+    <div class="card" id="sys-pending"><div class="skeleton"><span class="spinner"></span> Reading disks, security and update status…</div></div>`;
+}
+let sysLoading = false;
 async function loadSys() {
-  if (!DESKTOP) return;
-  try { state.sys = await window.tidy.psJson('sysinfo.ps1'); renderSys(state.sys); }
-  catch (e) { $('#sys-cards').innerHTML = `<div class="card bad">System info failed: ${esc(e.message)}</div>`; }
+  if (!DESKTOP || sysLoading) return;
+  sysLoading = true; $('#btn-refresh-sys').disabled = true;
+  const windows = !state.info || state.info.platform === 'win32';
+  let quick = false;
+  if (windows && !state.sys) { try { renderSysQuick(await window.tidy.sysQuick()); quick = true; } catch { /* the full read below still runs */ } }
+  try { state.sys = await window.tidy.psJson('sysinfo.ps1'); renderSys(state.sys); if (windows) renderAttention(state.sys); }
+  catch (e) {
+    const why = /TIMEOUT/.test(e.message) ? 'Windows did not answer in time. It may be busy installing updates.' : String(e.message).replace(/^Error invoking remote method '[^']+': Error: /, '').slice(0, 300);
+    const note = `<div class="bad">Could not read the full system details.</div><p class="muted small" style="margin:6px 0 10px">${esc(why)}</p><button class="tiny" id="btn-sys-retry">${icon('refresh')}Try again</button>`;
+    const pending = $('#sys-pending');
+    if ((quick || state.sys) && pending) pending.innerHTML = note;            // keep the quick figures on screen
+    else if (!state.sys) $('#sys-cards').innerHTML = `<div class="card">${note}</div>`;
+    else toast('Could not refresh the system details.', 'bad');
+    const retry = $('#btn-sys-retry'); if (retry) retry.onclick = loadSys;
+    log('✖ System details: ' + why);
+  }
+  finally { sysLoading = false; $('#btn-refresh-sys').disabled = false; }
 }
 $('#btn-refresh-sys').onclick = loadSys;
 
@@ -126,45 +248,61 @@ async function loadCategories() {
     <div class="group"><div class="group-head"><input type="checkbox" class="grp" data-group="${esc(g)}" checked title="toggle group"> ${icon({System:'chip',Browsers:'ext',Apps:'list',Developer:'wrench'}[g] || 'list')} ${esc(g)}</div>
       ${cats.map(c => { const denied = c.id === 'recycle' && recycleDenied; const off = c.locked || denied; return `<label class="cat ${c.locked ? 'locked' : ''}" ${off ? 'title="Disabled by policy"' : ''}><input type="checkbox" class="catbox" data-id="${esc(c.id)}" ${c.on && !denied ? 'checked' : ''} ${off ? 'disabled' : ''}>
         <span><span class="name">${esc(c.name)}${c.special ? ' <span class="warn">⚠</span>' : ''}</span><div class="desc">${esc(c.desc)}</div></span>
-        <span class="size" id="size-${esc(c.id)}"><span class="muted">?</span></span></label>`; }).join('')}
+        <span class="size empty" id="size-${esc(c.id)}"><b>—</b></span></label>`; }).join('')}
     </div>`).join('');
   $$('.grp').forEach(g => g.onchange = () => $$(`.catbox`).forEach(b => { const cat = state.cats.find(c => c.id === b.dataset.id); if (cat.group === g.dataset.group && !cat.special && !b.disabled) b.checked = g.checked; }));
   $$('.catbox').forEach(b => b.onchange = updateCleanSummary);
-  if (state.scan) { for (const c of state.scan) { const e = $(`#size-${c.id}`); if (e) e.innerHTML = `<b>${fmtBytes(c.size)}</b><div class="n">${c.count} files</div>`; } updateCleanSummary(); }
-  else if (state.cats.some(c => c.locked)) $('#clean-summary').textContent = 'Categories · pinned by policy';
+  if (state.scan) { for (const c of state.scan) paintCatSize(c); updateCleanSummary(); }
+  else if (state.cats.some(c => c.locked)) $('#clean-summary').textContent = 'Analyze to see how much space can be freed. The category list is pinned by policy.';
 }
+// One category's figure in the list: a size, 'empty', or 'not scanned' after a cancelled scan.
+function paintCatSize(c) {
+  const e = $(`#size-${c.id}`); if (!e) return;
+  e.classList.toggle('empty', !c.size);
+  e.innerHTML = c.skipped ? '<b>—</b><div class="n">not scanned</div>' : c.error ? '<b>—</b><div class="n">could not read</div>' : c.size ? `<b>${fmtBytes(c.size)}</b><div class="n">${c.count.toLocaleString()} files</div>` : '<b>empty</b>';
+}
+if (DESKTOP) window.tidy.onScanResult(c => { if (state.scanning) paintCatSize(c); });
 function selectedCatIds() { return $$('.catbox:checked').map(b => b.dataset.id); }
 function updateCleanSummary() {
   if (!state.scan) return;
   const ids = selectedCatIds();
   const total = state.scan.filter(r => ids.includes(r.id)).reduce((a, r) => a + r.size, 0);
-  $('#clean-summary').textContent = `Selected: ${fmtBytes(total)} in ${ids.length} categories` + (state.cats.some(c => c.locked) ? ' · pinned by policy' : '');
-  $('#btn-clean').dataset.keepDisabled = total > 0 ? '0' : '1';
+  const found = state.scan.reduce((a, r) => a + r.size, 0), partial = state.scan.some(r => r.skipped);
+  $('#clean-total').innerHTML = total > 0 ? `${fmtBytes(total)} <small>selected to clean</small>` : found > 0 ? 'Nothing selected' : 'Nothing to clean';
+  $('#clean-summary').textContent = (found > 0 ? `${fmtBytes(found)} found in ${state.scan.filter(r => r.size > 0).length} categories; ${ids.length} selected.` : 'The scanned categories are already empty.')
+    + (partial ? ' The scan was cancelled, so some categories were not measured.' : '') + (state.cats.some(c => c.locked) ? ' The category list is pinned by policy.' : '') + ' Files in use are skipped.';
+  $('#btn-clean').dataset.keepDisabled = total > 0 ? '0' : '1'; $('#btn-clean').title = total > 0 ? '' : 'Nothing is selected to clean';
   setEnabled('#btn-clean', !state.busy && total > 0);
+  // The next sensible step carries the emphasis: Analyze first, then Clean.
+  $('#btn-clean').classList.toggle('primary', total > 0); $('#btn-analyze').classList.toggle('primary', !(total > 0));
 }
 async function analyze() {
   if (!state.cats.length) await loadCategories();
-  const r = await runTask('Analyze cleanable files', () => window.tidy.scan());
-  if (!r) return;
+  $$('#clean-groups .size').forEach(e => { e.classList.add('empty'); e.innerHTML = '<span class="spinner"></span>'; });
+  $('#clean-total').textContent = 'Analyzing…'; $('#clean-summary').textContent = 'Measuring each category. Nothing is being deleted.';
+  state.scanning = true;
+  let r; try { r = await runTask('Analyze cleanable files', id => window.tidy.scan(id)); } finally { state.scanning = false; }
+  if (!r) { if (state.scan) { state.scan.forEach(paintCatSize); updateCleanSummary(); } else { $$('#clean-groups .size').forEach(e => { e.innerHTML = '<b>—</b>'; }); $('#clean-total').textContent = 'Not analyzed yet'; $('#clean-summary').textContent = 'The analysis did not finish. Try Analyze again.'; } return; }
   state.scan = r;
-  for (const c of r) { const e = $(`#size-${c.id}`); if (e) e.innerHTML = `<b>${fmtBytes(c.size)}</b><div class="n">${c.count} files</div>`; }
+  r.forEach(paintCatSize);
   const total = r.reduce((a, c) => a + c.size, 0);
-  log(`Analysis complete: ${fmtBytes(total)} reclaimable across ${r.filter(c => c.size > 0).length} categories.`);
+  log(r.some(c => c.skipped) ? `Analysis cancelled: ${fmtBytes(total)} found so far.` : `Analysis complete: ${fmtBytes(total)} reclaimable across ${r.filter(c => c.size > 0).length} categories.`);
   updateCleanSummary();
 }
 async function clean(ids) {
   ids = ids || selectedCatIds();
-  if (ids.includes('recycle') && !ask('Empty the Recycle Bin? Files in it will be permanently deleted.')) ids = ids.filter(i => i !== 'recycle');
+  if (ids.includes('recycle') && !(await ask('Empty the Recycle Bin?\n\nEverything in it will be deleted for good.', { okText: 'Empty the Recycle Bin', cancelText: 'Keep it', danger: true }))) ids = ids.filter(i => i !== 'recycle');
   if (!ids.length) return;
-  const r = await runTask('Clean selected categories', () => window.tidy.clean(ids));
+  const r = await runTask('Clean selected categories', id => window.tidy.clean(ids, id));
   if (!r) return;
   state.lastClean = r;
-  const rows = r.results.map(x => { const c = state.cats.find(k => k.id === x.id); return `<tr><td>${esc(c ? c.name : x.id)}</td><td class="num">${fmtBytes(x.freed)}</td><td class="num">${x.deleted}</td><td class="num">${x.skipped}</td></tr>`; }).join('');
+  toast(`${fmtBytes(r.totalFreed)} freed${r.cancelled ? ' before the clean was cancelled' : ''}.`);
+  const rows = r.results.map(x => { const c = state.cats.find(k => k.id === x.id); return `<tr><td>${esc(c ? c.name : x.id)}</td><td class="num">${fmtBytes(x.freed)}</td><td class="num">${x.deleted}</td><td class="num">${x.skipped}</td><td>${x.error ? '<span class="chip bad">did not finish</span> ' + esc(String(x.error).replace(/^Error invoking remote method '[^']+': Error: /, '')) : ''}</td></tr>`; }).join('');
   $('#clean-result').hidden = false;
   $('#clean-result').innerHTML = `<div class="stat-big">${fmtBytes(r.totalFreed)} <small>freed</small></div>
-    <div class="muted small">C: free space ${fmtBytes(r.freeBefore)} → ${fmtBytes(r.freeAfter)}</div>
-    <table style="margin-top:8px"><thead><tr><th>Category</th><th>Freed</th><th>Files</th><th>In use (skipped)</th></tr></thead><tbody>${rows}</tbody></table>`;
-  await analyze();
+    <div class="muted small">C: free space ${fmtBytes(r.freeBefore)} → ${fmtBytes(r.freeAfter)}${r.cancelled ? ' · cancelled before every category was cleaned' : ''}</div>
+    <table style="margin-top:8px"><thead><tr><th>Category</th><th>Freed</th><th>Files</th><th>In use (skipped)</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+  if (!r.cancelled) await analyze();
 }
 $('#btn-analyze').onclick = analyze;
 $('#btn-clean').onclick = () => clean();
@@ -202,10 +340,10 @@ function renderDiag(d) {
     <div class="card wide"><h3>${icon('clock')} Most recent errors</h3>${recent}</div>`;
 }
 $('#btn-diag').onclick = async () => {
-  const d = await runTask('Diagnostics', () => window.tidy.psJson('diag.ps1'));
+  const d = await runTask('Diagnostics', id => window.tidy.psJson('diag.ps1', undefined, id));
   if (d) { state.diag = d; renderDiag(d); }
 };
-$$('.exe').forEach(b => b.onclick = () => runTask(b.textContent.trim(), id => window.tidy.runExe(id, b.dataset.exe, { drive: 'C:' })));
+$$('.exe').forEach(b => b.onclick = () => runTask(b.dataset.label || b.textContent.trim(), id => window.tidy.runExe(id, b.dataset.exe, { drive: 'C:' })));
 $('#btn-defscan').onclick = () => runTask('Defender quick scan', id => window.tidy.runPs(id, 'defender.ps1', ['-Action', 'QuickScan']));
 
 // ---------------------------------------------------------------- updates
@@ -218,7 +356,7 @@ function renderWu(w) {
   $('#btn-wu-install').dataset.keepDisabled = w.updates.length ? '0' : '1';
   setEnabled('#btn-wu-install', !!w.updates.length);
 }
-$('#btn-wu-check').onclick = async () => { const w = await runTask('Windows Update check', () => window.tidy.psJson('wu-check.ps1')); if (w) { state.wu = w; renderWu(w); } };
+$('#btn-wu-check').onclick = async () => { const w = await runTask('Windows Update check', id => window.tidy.psJson('wu-check.ps1', undefined, id)); if (w) { state.wu = w; renderWu(w); } };
 $('#btn-wu-install').onclick = async () => {
   const r = await runTask('Install Windows updates', id => window.tidy.runPs(id, 'wu-install.ps1'));
   if (r && r.result && r.result.rebootRequired) notify('Updates installed. A restart is required to finish.');
@@ -240,7 +378,7 @@ function renderWinget(items) {
   $('#btn-wg-selected').dataset.keepDisabled = '0'; setEnabled('#btn-wg-selected', true);
 }
 async function refreshWinget() {
-  const r = await runTask('winget upgrade list', () => window.tidy.wingetList());
+  const r = await runTask('winget upgrade list', id => window.tidy.wingetList(id));
   if (!r) return;
   if (r.error) { $('#wg-body').innerHTML = `<span class="bad">${esc(r.error)}</span>`; return; }
   state.winget = r.items; renderWinget(r.items);
@@ -290,7 +428,7 @@ function renderDrivers(d) {
   setEnabled('#btn-drv-install', !!d.drivers.length);
 }
 async function checkDrivers() {
-  const d = await runTask('Driver check (Microsoft Update)', () => window.tidy.psJson('drivers.ps1'));
+  const d = await runTask('Driver check (Microsoft Update)', id => window.tidy.psJson('drivers.ps1', undefined, id));
   if (d) { state.drivers = d; renderDrivers(d); log(`${d.drivers.length} driver update(s) offered; ${d.problemDevices.length} device(s) with problems.`); }
   return d;
 }
@@ -347,7 +485,7 @@ $('#btn-dup-scan').onclick = scanDuplicates;
 $('#btn-dup-auto').onclick = () => { $$('.dupbox').forEach(b => { const first = b.closest('.dup-group').querySelector('.dupbox'); b.checked = b !== first; }); updateDupSummary(); };
 $('#btn-dup-trash').onclick = async () => {
   const sel = dupSelection(); if (!sel.length) return;
-  if (!ask(`Send ${sel.length} file(s) to the Recycle Bin?`)) return;
+  if (!(await ask(`Send ${sel.length} file${sel.length === 1 ? '' : 's'} to the Recycle Bin?\n\nYou can restore them from the Recycle Bin until it is emptied.`, { okText: 'Recycle', danger: true }))) return;
   const r = await runTask(`Recycle ${sel.length} duplicate(s)`, () => window.tidy.dupTrash(sel));
   if (r) { log(`Recycled ${r.ok} file(s), ${fmtBytes(r.bytes)}; ${r.failed} failed.`); await scanDuplicates(); }
 };
@@ -386,12 +524,25 @@ function renderPrograms() {
   applyGatedButtons($('#prog-body'));
   $$('#prog-body .prog-un').forEach(b => b.onclick = () => uninstallProgram(shown[+b.dataset.i]));
 }
-async function loadPrograms() {
-  const list = await runTask('List installed programs', () => window.tidy.psJson('programs.ps1'));
-  if (!list) return;
-  state.programs = Array.isArray(list) ? list : [list];
-  log(`${state.programs.length} programs found (${state.programs.filter(p => p.kind === 'appx').length} Store apps).`);
-  renderPrograms();
+// One load at a time: a second request while the list is loading waits for the same result.
+function loadPrograms() { return state.programsLoading || (state.programsLoading = readPrograms()); }
+async function readPrograms() {
+  const btn = $('#btn-prog-refresh'); btn.dataset.keepDisabled = '1'; btn.disabled = true;
+  if (!state.programs) $('#prog-body').innerHTML = '<div class="card muted"><span class="spinner"></span> Reading the list of installed programs…</div>';
+  $('#prog-summary').textContent = 'Loading…';
+  try {
+    const list = await window.tidy.psJson('programs.ps1');
+    state.programs = Array.isArray(list) ? list : list ? [list] : [];
+    log(`${state.programs.length} programs found (${state.programs.filter(p => p.kind === 'appx').length} Store apps).`);
+    renderPrograms();
+  } catch (e) {
+    gateFailure('List installed programs', e);
+    $('#prog-summary').textContent = '';
+    if (!state.programs) $('#prog-body').innerHTML = '<div class="card muted">The list of installed programs could not be read. Choose “Refresh list” to try again.</div>';
+    else renderPrograms();
+  } finally {
+    state.programsLoading = null; btn.dataset.keepDisabled = '0'; btn.disabled = !!state.busy || !!btn.dataset.locked;
+  }
 }
 async function uninstallProgram(p) {
   if (!p) return;
@@ -399,7 +550,7 @@ async function uninstallProgram(p) {
   const msg = p.kind === 'appx'
     ? `Uninstall the Store app “${p.name}”?`
     : `Uninstall “${p.name}”?\n\nThis launches its uninstaller. You may see the program's own uninstall window or UAC prompts; follow them to finish.`;
-  if (!ask(msg)) return;
+  if (!(await ask(msg, { okText: 'Uninstall', danger: true }))) return;
   const args = p.kind === 'appx'
     ? ['-Kind', 'appx', '-Id', p.id]
     : ['-Kind', 'registry', '-Id', p.id].concat(silent && p.quiet ? ['-Silent'] : []);
@@ -420,17 +571,17 @@ $('#prog-sort').onchange = () => { if (state.programs) renderPrograms(); };
 // `gate` = the lib/gate action the step's machine-changing part maps to; runSteps skips the whole
 // step (reason license/policy) instead of letting it run into main's guard half-way through.
 const ALL_STEPS = [
-  { key: 'diag', label: 'Diagnostics', run: async () => { const d = await runTask('Diagnostics', () => window.tidy.psJson('diag.ps1')); if (d) { state.diag = d; renderDiag(d); } return !!d; } },
-  { key: 'clean', label: 'Clean junk files', gate: 'clean', run: async () => { if (!state.cats.length) await loadCategories(); await analyze(); const ids = state.cats.filter(c => c.on && !c.special).map(c => c.id); const before = state.lastClean; await clean(ids); return state.lastClean !== before; } },
+  { key: 'diag', label: 'Diagnostics', run: async () => { const d = await runTask('Diagnostics', id => window.tidy.psJson('diag.ps1', undefined, id)); if (d) { state.diag = d; renderDiag(d); } return !!d; } },
+  { key: 'clean', label: 'Clean junk files', gate: 'clean', run: async () => { if (!state.cats.length) await loadCategories(); await analyze(); const ids = state.cats.filter(c => c.on && !c.special).map(c => c.id); const before = state.lastClean; await clean(ids); return state.lastClean !== before && !state.lastClean.cancelled; } },
   { key: 'cleanmgr', label: 'Windows Disk Cleanup', gate: 'cleanmgr', run: async () => !!(await runTask('Windows Disk Cleanup (cleanmgr)', id => window.tidy.runPs(id, 'cleanmgr.ps1'))) },
   { key: 'dism', label: 'DISM health scan (+ repair if needed)', gate: 'dism-restore', run: async () => { const r = await runTask('DISM ScanHealth', id => window.tidy.runExe(id, 'dism-scan')); if (!r) return false; if (state.taskLines.some(l => /repairable/i.test(l))) { log('Component store is repairable, running RestoreHealth'); const r2 = await runTask('DISM RestoreHealth', id => window.tidy.runExe(id, 'dism-restore')); return !!r2; } return true; } },
   { key: 'sfc', label: 'System File Checker', gate: 'sfc', run: async () => !!(await runTask('SFC /scannow', id => window.tidy.runExe(id, 'sfc'))) },
   { key: 'chkdsk', label: 'CHKDSK online scan', run: async () => !!(await runTask('CHKDSK /scan', id => window.tidy.runExe(id, 'chkdsk', { drive: 'C:' }))) },
   { key: 'defupd', label: 'Defender signatures', run: async () => !!(await runTask('Defender signature update', id => window.tidy.runPs(id, 'defender.ps1', ['-Action', 'Update']))) },
   { key: 'defscan', label: 'Defender quick scan', run: async () => !!(await runTask('Defender quick scan', id => window.tidy.runPs(id, 'defender.ps1', ['-Action', 'QuickScan']))) },
-  { key: 'wu', label: 'Windows Update', gate: 'wu-install', run: async () => { const w = await runTask('Windows Update check', () => window.tidy.psJson('wu-check.ps1')); if (!w) return false; state.wu = w; renderWu(w); if (w.updates.length) { const r = await runTask('Install Windows updates', id => window.tidy.runPs(id, 'wu-install.ps1')); if (r && r.result && r.result.rebootRequired) state.allReboot = true; return !!r; } return true; } },
+  { key: 'wu', label: 'Windows Update', gate: 'wu-install', run: async () => { const w = await runTask('Windows Update check', id => window.tidy.psJson('wu-check.ps1', undefined, id)); if (!w) return false; state.wu = w; renderWu(w); if (w.updates.length) { const r = await runTask('Install Windows updates', id => window.tidy.runPs(id, 'wu-install.ps1')); if (r && r.result && r.result.rebootRequired) state.allReboot = true; return !!r; } return true; } },
   { key: 'drivers', label: 'Driver updates', gate: 'drivers-install', run: async () => { const d = await checkDrivers(); if (!d) return false; if (d.drivers.length) { const r = await runTask(`Install ${d.drivers.length} driver(s)`, id => window.tidy.runPs(id, 'wu-install.ps1', ['-Drivers'])); if (r && r.result && r.result.rebootRequired) state.allReboot = true; return !!r; } return true; } },
-  { key: 'winget', label: 'App updates (winget)', gate: 'winget-upgrade', run: async () => { const r = await runTask('winget upgrade list', () => window.tidy.wingetList()); if (!r || r.error) return false; state.winget = r.items; renderWinget(r.items); if (r.items.some(i => !i.explicit)) { await runTask('winget upgrade --all', id => window.tidy.runExe(id, 'winget-all')); await refreshWinget(); } return true; } },
+  { key: 'winget', label: 'App updates (winget)', gate: 'winget-upgrade', run: async () => { const r = await runTask('winget upgrade list', id => window.tidy.wingetList(id)); if (!r || r.error) return false; state.winget = r.items; renderWinget(r.items); if (r.items.some(i => !i.explicit)) { await runTask('winget upgrade --all', id => window.tidy.runExe(id, 'winget-all')); await refreshWinget(); } return true; } },
   { key: 'dup', label: 'Duplicate file scan (report only)', run: async () => { if (!state.dupRoots.length) await loadDupRoots(); return !!(await scanDuplicates()); } },
   { key: 'maint', label: 'Windows Automatic Maintenance', run: async () => !!(await runTask('Automatic maintenance', id => window.tidy.runExe(id, 'maintenance'))) },
   { key: 'refresh', label: 'Refresh dashboard', run: async () => { await loadSys(); return true; } }
@@ -473,7 +624,7 @@ async function doAllTheThings() {
   if (state.allRunning) return;
   if (edition() === 'evaluation') { log('License required for Do all the things — analysis and checks work in evaluation; cleaning, repairs and installs need a license.'); if (!state.unattended) showTab('license'); return; }
   if (gateDecision('do-all') === 'policy') { log('Disabled by policy (do-all).'); return; }
-  if (!ask(DOALL_TEXT)) return;
+  if (!(await ask(DOALL_TEXT, { okText: 'Start' }))) return;
   state.allRunning = true; state.allStop = false; state.allReboot = false;
   const card = $('#all-card'); card.hidden = false; applyIcons(card); renderAllSteps({});
   const btn = $('#btn-all');
@@ -653,12 +804,22 @@ function applyLicense(lic) {
 }
 
 // Spec 6.3 renderer effects. Everything here is cosmetic; main.js refuses the same actions.
+// A group heading in the sidebar is shown only while at least one page under it is.
+function syncNavLabels() {
+  $$('.nav-label').forEach(label => {
+    let any = false;
+    for (let n = label.nextElementSibling; n && !n.classList.contains('nav-label'); n = n.nextElementSibling) if (n.classList.contains('nav-btn') && !n.hidden) any = true;
+    label.hidden = !any;
+  });
+}
 function applyPolicy() {
   const pd = policyData(), enforced = policyEnforced();
   const hide = edition() === 'evaluation' ? Object.keys(TITLES).filter(t => !['dashboard', 'cleaner', 'license'].includes(t)) : (enforced && Array.isArray(pd.hideTabs) ? pd.hideTabs.filter(t => t !== 'dashboard' && t !== 'license') : []);
   $('#btn-quick').hidden = $('#btn-all').hidden = $('#btn-report').hidden = edition() === 'evaluation';
+  const rc = $('.run-cards'); if (rc) rc.hidden = edition() === 'evaluation';
   state.hiddenTabs = hide;
   $$('.nav-btn').forEach(b => { b.hidden = hide.includes(b.dataset.tab); });
+  syncNavLabels();
   $$('.tab').forEach(t => { t.hidden = hide.includes(t.id.replace(/^tab-/, '')); });
   const cur = $('.nav-btn.active'); if (cur && hide.includes(cur.dataset.tab)) showTab('dashboard');
   applyGatedButtons();
@@ -809,7 +970,7 @@ async function activateLicense(scope) {
     applyLicense(r.state || await window.tidy.licenseState());
     return;
   }
-  if (r.fallback === 'user' && ask(`NodeMend cannot write the license to ${state.lic.targets[scope]} (${r.error}).\n\nStore it for your user account only instead?`)) return activateLicense('user');
+  if (r.fallback === 'user' && await ask(`NodeMend cannot write the license to ${state.lic.targets[scope]} (${r.error}).\n\nStore it for your user account only instead?`)) return activateLicense('user');
   $('#lic-check-result').innerHTML = r.status !== 'valid' ? describeCheck({ status: r.status, detail: r.detail, payload: null }) : `<span class="bad">Could not write the license: ${esc(r.error || 'unknown error')}</span>`;
   log(`License not activated: ${r.status !== 'valid' ? r.status : r.error}`);
 }
@@ -833,7 +994,7 @@ $('#btn-lic-check').onclick = async () => {
 $('#btn-lic-activate').onclick = () => activateLicense();
 $('#btn-lic-remove').onclick = async () => {
   const l = state.lic && state.lic.license; if (!l) return;
-  if (!ask(`Remove the organisation key ${l.id} stored at ${l.path}?\n\nNodeMend keeps every feature. Only the organisation name is removed.`)) return;
+  if (!(await ask(`Remove the organisation key ${l.id}?\n\nIt is stored at ${l.path}. NodeMend keeps every feature. Only the organisation name is removed.`, { okText: 'Remove key', danger: true }))) return;
   try { const r = await window.tidy.licenseRemove(); if (r.ok) { log(`License removed from ${r.path}`); applyLicense(r.state || await window.tidy.licenseState()); } else log('License not removed: ' + r.error); }
   catch (e) { log('License not removed: ' + (e.message || e)); }
 };
@@ -844,8 +1005,8 @@ $('#btn-report-open').onclick = async () => { try { const r = await window.tidy.
 $('#btn-report-dir-save').onclick = async () => { try { await window.tidy.settingsSet({ reportDir: $('#lic-report-dir').value.trim() }); log('Report directory saved.'); await reloadLicense(); } catch (e) { log('Could not save the report directory: ' + (e.message || e)); } };
 $('#btn-audit-open').onclick = async () => { try { const r = await window.tidy.auditOpen(); if (!r.ok) log('Cannot open audit folder: ' + (r.error || '')); } catch (e) { gateFailure('Open audit folder', e); } };
 $('#btn-cmd-copy').onclick = () => { navigator.clipboard.writeText($('#lic-cmdline').textContent); log('Command line copied to the clipboard.'); };
-$('#btn-sched-install').onclick = async () => { if (!ask('Install the scheduled task "NodeMend Maintenance" (Sunday 03:00, runs as SYSTEM with the command line shown)?')) return; try { const r = await window.tidy.schedule('install'); log(r.ok ? 'Scheduled task installed.' : 'Task not installed: ' + (r.error || '')); } catch (e) { gateFailure('Install scheduled task', e); } refreshSchedule(); };
-$('#btn-sched-remove').onclick = async () => { if (!ask('Remove the scheduled task "NodeMend Maintenance"?')) return; try { const r = await window.tidy.schedule('remove'); log(r.ok ? 'Scheduled task removed.' : 'Task not removed: ' + (r.error || '')); } catch (e) { gateFailure('Remove scheduled task', e); } refreshSchedule(); };
+$('#btn-sched-install').onclick = async () => { if (!(await ask('Install the weekly scheduled task?\n\n"NodeMend Maintenance" runs every Sunday at 03:00 as SYSTEM, with the command line shown on this page.', { okText: 'Install task' }))) return; try { const r = await window.tidy.schedule('install'); log(r.ok ? 'Scheduled task installed.' : 'Task not installed: ' + (r.error || '')); } catch (e) { gateFailure('Install scheduled task', e); } refreshSchedule(); };
+$('#btn-sched-remove').onclick = async () => { if (!(await ask('Remove the scheduled task "NodeMend Maintenance"?', { okText: 'Remove task', danger: true }))) return; try { const r = await window.tidy.schedule('remove'); log(r.ok ? 'Scheduled task removed.' : 'Task not removed: ' + (r.error || '')); } catch (e) { gateFailure('Remove scheduled task', e); } refreshSchedule(); };
 
 // ---------------------------------------------------------------- init
 (async function init() {
@@ -861,6 +1022,9 @@ $('#btn-sched-remove').onclick = async () => { if (!ask('Remove the scheduled ta
   window.tidy.onLicenseChanged(async () => { try { applyLicense(await window.tidy.licenseState()); if ($('#tab-license').classList.contains('active')) refreshEnterprise(); } catch { /* main will resend */ } });
   const lic = state.lic || {};
   log(`${lic.productName || 'NodeMend'} ready on ${state.info.hostname} as ${state.info.user}${state.info.elevated ? ' (elevated)' : ''} — ${editionLabel(lic.edition)}${lic.license ? ' licensed to ' + lic.license.licensee : ''}.`);
+  for (const n of state.info.notices || []) log('Note: ' + n);
+  let logOpen = false; try { logOpen = localStorage.getItem('nodemend.logOpen') === '1'; } catch { /* storage unavailable */ }
+  setLogOpen(logOpen);
   setBusy(null);
   await loadSys();
   if (!state.cats.length) await loadCategories();
